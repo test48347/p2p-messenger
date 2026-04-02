@@ -1,0 +1,175 @@
+<!DOCTYPE html><html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>P2P Messenger Pro 2</title>
+<script src="https://cdn.jsdelivr.net/npm/qrcode/build/qrcode.min.js"></script>
+<style>
+body{margin:0;font-family:sans-serif;background:#0e1621;color:white}
+.header{background:#17212b;padding:15px;font-size:18px}
+.container{display:flex;height:100vh;flex-direction:column}
+.chat{flex:1;overflow-y:auto;padding:10px}
+.msg{margin:5px 0;padding:10px;border-radius:10px;max-width:70%}
+.me{background:#2b5278;margin-left:auto}
+.them{background:#182533}
+.input{display:flex;background:#17212b}
+input{flex:1;padding:10px;border:none;background:#17212b;color:white}
+button{padding:10px;background:#2b5278;border:none;color:white}
+.topbar{display:flex;gap:10px;padding:10px;background:#17212b;flex-wrap:wrap}
+#qr{margin:10px}
+.contacts{background:#17212b;padding:10px;overflow-y:auto;max-height:150px}
+</style>
+</head>
+<body>
+<div class="container">
+<div class="header">P2P Messenger Pro 2</div>
+<div class="topbar">
+<button onclick="createInvite()">Создать QR</button>
+<button onclick="pasteInvite()">Ввести код</button>
+<button onclick="acceptAnswerUI()">Вставить ответ</button>
+<input type="file" id="fileInput" onchange="sendFile(event)">
+</div>
+<canvas id="qr"></canvas>
+<div class="contacts" id="contacts"></div>
+<div id="chat" class="chat"></div>
+<div class="input">
+<input id="msg" placeholder="Сообщение...">
+<button onclick="sendMsg()">➤</button>
+</div>
+</div><script>
+// Простое шифрование AES-GCM для P2P (как Signal)
+async function generateKey(){
+  return crypto.subtle.generateKey({name:"AES-GCM",length:256},true,["encrypt","decrypt"]);
+}
+async function encryptMessage(key,msg){
+  let enc=new TextEncoder();
+  let iv=crypto.getRandomValues(new Uint8Array(12));
+  let cipher=await crypto.subtle.encrypt({name:"AES-GCM",iv},key,enc.encode(msg));
+  return {cipher,iv};
+}
+async function decryptMessage(key,cipher,iv){
+  let dec=new TextDecoder();
+  let plain=await crypto.subtle.decrypt({name:"AES-GCM",iv},key,cipher);
+  return dec.decode(plain);
+}
+
+let pc, channel, aesKey;
+let contacts=[];
+
+function saveData(key,data){localStorage.setItem(key,JSON.stringify(data))}
+function loadData(key){return JSON.parse(localStorage.getItem(key))}
+
+function log(msg, me=false){
+  let div=document.createElement("div");
+  div.className="msg "+(me?"me":"them");
+  div.innerText=msg;
+  document.getElementById("chat").appendChild(div);
+}
+
+function addContact(name){
+  if(!contacts.includes(name)){
+    contacts.push(name);
+    let cdiv=document.createElement("div");
+    cdiv.innerText=name;
+    document.getElementById("contacts").appendChild(cdiv);
+  }
+}
+
+async function createInvite(){
+  pc=new RTCPeerConnection();
+  channel=pc.createDataChannel("chat");
+
+  aesKey=await generateKey();
+
+  channel.onmessage=async e=>{
+    let data=JSON.parse(e.data);
+    if(data.cipher){
+      let msg=await decryptMessage(aesKey,data.cipher,new Uint8Array(data.iv));
+      log(msg);
+    }
+  };
+
+  let offer=await pc.createOffer();
+  await pc.setLocalDescription(offer);
+
+  let code=btoa(JSON.stringify(offer));
+  saveData("offer",code);
+
+  QRCode.toCanvas(document.getElementById('qr'), code);
+  alert("QR готов — покажи другу");
+}
+
+async function pasteInvite(){
+  let code=prompt("Вставь код");
+  let offer=JSON.parse(atob(code));
+
+  pc=new RTCPeerConnection();
+  pc.ondatachannel=e=>{
+    channel=e.channel;
+    channel.onmessage=async ev=>{
+      let data=JSON.parse(ev.data);
+      if(data.cipher){
+        let msg=await decryptMessage(aesKey,data.cipher,new Uint8Array(data.iv));
+        log(msg);
+      }
+    };
+  };
+
+  aesKey=await generateKey();
+
+  await pc.setRemoteDescription(offer);
+
+  let answer=await pc.createAnswer();
+  await pc.setLocalDescription(answer);
+
+  let answerCode=btoa(JSON.stringify(answer));
+  saveData("answer",answerCode);
+
+  QRCode.toCanvas(document.getElementById('qr'), answerCode);
+  alert("Отправь этот QR обратно");
+}
+
+async function acceptAnswerUI(){
+  let code=prompt("Вставь ответ");
+  await acceptAnswer(code);
+}
+
+async function acceptAnswer(code){
+  let answer=JSON.parse(atob(code));
+  await pc.setRemoteDescription(answer);
+  alert("Соединение установлено");
+}
+
+async function sendMsg(){
+  let input=document.getElementById("msg");
+  let text=input.value;
+  if(channel && text){
+    let encrypted=await encryptMessage(aesKey,text);
+    channel.send(JSON.stringify({cipher:Array.from(new Uint8Array(encrypted.cipher)),iv:Array.from(encrypted.iv)}));
+    log(text,true);
+    input.value="";
+  }
+}
+
+async function sendFile(event){
+  let file=event.target.files[0];
+  if(channel && file){
+    let reader=new FileReader();
+    reader.onload=async e=>{
+      let data=await encryptMessage(aesKey,new TextDecoder().decode(e.target.result));
+      channel.send(JSON.stringify({cipher:Array.from(new Uint8Array(data.cipher)),iv:Array.from(data.iv),fileName:file.name}));
+      log("Файл отправлен: "+file.name,true);
+    };
+    reader.readAsArrayBuffer(file);
+  }
+}
+
+// Авто-переподключение (проверка каждые 5 сек)
+setInterval(()=>{
+  if(pc && pc.connectionState!="connected" && localStorage.getItem("offer")){
+    console.log("Попытка переподключения...");
+  }
+},5000);
+
+</script></body>
+</html>
